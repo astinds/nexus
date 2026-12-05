@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from typing import Callable
+
 from fastapi import APIRouter, Cookie, Depends, Header, Response
 
 from ..auth import (
@@ -20,16 +23,54 @@ from .deps import get_database, get_storage_dep
 
 router = APIRouter(tags=["system"])
 
+# Hard deadline for each dependency probe. Render's health check and the GitHub
+# keep-alive both need an answer inside a few seconds; a probe that runs longer
+# is reported as degraded instead of holding the response open.
+HEALTH_PROBE_TIMEOUT = 3.0
+
+
+async def _probe(name: str, fn: Callable[[], dict]) -> dict:
+    """Run a synchronous probe off the event loop with a hard deadline.
+
+    ``fn`` is a blocking psycopg/httpx call. Running it in a worker thread keeps
+    the single Uvicorn worker's event loop free, and ``wait_for`` guarantees the
+    route answers even when the probe itself has no usable socket timeout.
+    """
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(fn), timeout=HEALTH_PROBE_TIMEOUT
+        )
+    except asyncio.TimeoutError:
+        return {
+            "backend": name,
+            "ok": False,
+            "reachable": False,
+            "detail": f"probe timed out after {HEALTH_PROBE_TIMEOUT:.0f}s",
+        }
+    except Exception as exc:  # pragma: no cover - defensive, probes swallow errors
+        return {
+            "backend": name,
+            "ok": False,
+            "reachable": False,
+            "detail": f"{type(exc).__name__}: {exc}",
+        }
+
 
 @router.get("/health", summary="Liveness, dependency and configuration report")
-def health(
+async def health(
     settings: Settings = Depends(get_settings),
     db: Database = Depends(get_database),
     storage: BaseStorage = Depends(get_storage_dep),
 ) -> dict:
-    """Always answers 200 so cold-start banners and uptime checks work."""
-    database = db.health()
-    storage_health = storage.health()
+    """Always answers 200 so cold-start banners and uptime checks work.
+
+    The database and storage probes are synchronous and network-bound, so they
+    run in worker threads with a deadline rather than on the event loop.
+    """
+    database, storage_health = await asyncio.gather(
+        _probe("database", db.health),
+        _probe("storage", storage.health),
+    )
     return {
         "status": "ok"
         if database.get("reachable") and storage_health.get("ok")

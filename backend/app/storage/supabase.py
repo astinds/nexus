@@ -46,12 +46,17 @@ class SupabaseStorage(BaseStorage):
         bucket: str,
         *,
         timeout: float = 30.0,
+        health_timeout: float = 3.0,
     ) -> None:
         if not base_url or not service_key:
             raise StorageError("SupabaseStorage needs SUPABASE_URL and SUPABASE_SERVICE_KEY")
         self.base_url = base_url.rstrip("/")
         self.bucket = sanitize_key(bucket)
         self._timeout = timeout
+        # The health probe is on the request path of /api/v1/health: it must not
+        # inherit the 30 s transfer timeout, or a paused Supabase project stalls
+        # the report instead of reporting it as degraded.
+        self._health_timeout = health_timeout
         self._headers = {
             "Authorization": f"Bearer {service_key}",
             "apikey": service_key,
@@ -168,7 +173,7 @@ class SupabaseStorage(BaseStorage):
             response = httpx.get(
                 f"{self.base_url}/storage/v1/bucket/{self.bucket}",
                 headers=self._headers,
-                timeout=self._timeout,
+                timeout=self._health_timeout,
             )
             ok = response.status_code == 200
             return {

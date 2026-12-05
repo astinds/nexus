@@ -89,16 +89,30 @@ class Database:
             with conn.cursor() as cur:
                 yield cur
 
-    def health(self) -> dict[str, Any]:
-        """Never raises: /api/v1/health must answer even with a dead database."""
+    def health(self, connect_timeout: float = 3.0) -> dict[str, Any]:
+        """Never raises, and never blocks longer than ``connect_timeout``.
+
+        The probe opens a throwaway connection instead of borrowing from the
+        pool. ``pool.connection()`` waits for the pool's own (longer) acquire
+        timeout and occupies a connection a live request may need, so a paused
+        Supabase project could stall /api/v1/health past Render's health-check
+        deadline even though this method never raises.
+        """
         if not self.configured:
             return {
                 "configured": False,
                 "reachable": False,
                 "detail": "DATABASE_URL is not set",
             }
+        conn: Any = None
         try:
-            with self.cursor() as cur:
+            conn = psycopg.connect(
+                self.url,
+                connect_timeout=max(1, int(connect_timeout)),
+                row_factory=dict_row,
+                autocommit=True,
+            )
+            with conn.cursor() as cur:
                 cur.execute("select version() as server_version, current_database() as db")
                 row = cur.fetchone() or {}
                 migrations: int | None = None
@@ -120,6 +134,12 @@ class Database:
                 "reachable": False,
                 "detail": f"{type(exc).__name__}: {exc}",
             }
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # pragma: no cover - close on a dead socket
+                    pass
 
     def close(self) -> None:
         if self._pool is not None:

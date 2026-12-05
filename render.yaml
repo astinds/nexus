@@ -7,7 +7,11 @@ services:
     runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
-    healthCheckPath: /api/v1/health
+    # Render's own liveness probe. It must not depend on Postgres or Supabase:
+    # /api/v1/health reports dependency state and can be slow or degraded when a
+    # free-tier database is paused, and a failing health check takes the whole
+    # deploy down. The dependency report stays at /api/v1/health.
+    healthCheckPath: /health
     envVars:
       - key: DATABASE_URL
         sync: false
